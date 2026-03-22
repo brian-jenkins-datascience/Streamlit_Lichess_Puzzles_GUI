@@ -16,7 +16,7 @@ import chess.svg
 from datetime import datetime
 
 # --- Configuration & Database Connection ---
-DB_PATH = r"C:\Users\Brian\Documents\Lichess_Puzzle_Data\lichess_puzzles.db"  # Ensure this points to your SQLite file
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lichess_puzzles.db")
 TABLE_NAME = "puzzles"
 RESULTS_TABLE = "puzzle_results"
 
@@ -65,6 +65,13 @@ st.set_page_config(page_title="Lichess Puzzle Solver", layout="wide")
 # --- Sidebar: Puzzle Source ---
 st.sidebar.header("Puzzle Source")
 load_mode = st.sidebar.radio("Load puzzles from", ["Database Filters", "CSV File"], horizontal=True)
+
+st.sidebar.markdown("---")
+st.sidebar.header("Puzzle Mode")
+puzzle_mode = st.sidebar.radio("Mode", ["Standard", "Blunder Check"], horizontal=True, key="puzzle_mode_radio")
+blunder_mode = (puzzle_mode == "Blunder Check")
+if blunder_mode:
+    st.sidebar.caption("The first move is shown above the board. Visualize why it's a blunder, then step through the refutation.")
 
 @st.cache_data
 def load_puzzles_by_ids(puzzle_ids):
@@ -135,11 +142,18 @@ else:
 if "selected_idx" not in st.session_state:
     st.session_state.selected_idx = 0
 
-# Clamp index to valid range when dataset changes
-st.session_state.selected_idx = min(st.session_state.selected_idx, len(df) - 1)
+# Clamp index to valid range when dataset changes; guard against stale non-int widget state
+try:
+    st.session_state.selected_idx = min(int(st.session_state.selected_idx), len(df) - 1)
+except (TypeError, ValueError):
+    st.session_state.selected_idx = 0
+st.session_state.selected_idx = max(0, st.session_state.selected_idx)
 
 def on_selectbox_change():
     st.session_state.selected_idx = st.session_state._puzzle_selectbox
+
+# Keep the selectbox widget in sync when navigation buttons change selected_idx
+st.session_state["_puzzle_selectbox"] = st.session_state.selected_idx
 
 selected_idx = st.selectbox(
     "Select Puzzle", range(len(df)),
@@ -155,10 +169,17 @@ p = df.iloc[selected_idx]
 if "show_san" not in st.session_state:
     st.session_state.show_san = False
 
-# Reset state when puzzle changes
-if "move_step" not in st.session_state or st.session_state.get("current_puzzle_id") != p['PuzzleId']:
-    st.session_state.move_step = 1
+default_step = 0 if blunder_mode else 1
+
+# Reset state when puzzle changes or mode changes
+if (
+    "move_step" not in st.session_state
+    or st.session_state.get("current_puzzle_id") != p['PuzzleId']
+    or st.session_state.get("current_mode") != blunder_mode
+):
+    st.session_state.move_step = default_step
     st.session_state.current_puzzle_id = p['PuzzleId']
+    st.session_state.current_mode = blunder_mode
     st.session_state.show_san = False
 
 # ... (rest of your logic) ...
@@ -175,9 +196,17 @@ for m in uci_moves:
     temp_board.push_uci(m)
 
 # Advance board to current step
-for i in range(st.session_state.move_step):
-    if i < len(uci_moves):
-        board.push_uci(uci_moves[i])
+if blunder_mode:
+    # move_step=0: show FEN (pre-blunder). move_step>0: play move 0 through move_step
+    # so the refutation moves are legal on the board, but only the refutation move is highlighted
+    if st.session_state.move_step > 0:
+        for i in range(st.session_state.move_step + 1):
+            if i < len(uci_moves):
+                board.push_uci(uci_moves[i])
+else:
+    for i in range(st.session_state.move_step):
+        if i < len(uci_moves):
+            board.push_uci(uci_moves[i])
 
 # --- Preload results for current puzzle set ---
 all_results = get_results_for_puzzles(df['PuzzleId'].tolist())
@@ -202,14 +231,16 @@ with col1:
     # --- Move Controls ---
     st.markdown("### Move Controls")
     c1, c2, c3 = st.columns(3)
+    min_step = 0 if blunder_mode else 1
+    max_step = len(uci_moves) - 1 if blunder_mode else len(uci_moves)
     if c1.button("⬅️ Prev Move"):
-        st.session_state.move_step = max(1, st.session_state.move_step - 1)
+        st.session_state.move_step = max(min_step, st.session_state.move_step - 1)
         st.rerun()
     if c2.button("Next Move ➡️"):
-        st.session_state.move_step = min(len(uci_moves), st.session_state.move_step + 1)
+        st.session_state.move_step = min(max_step, st.session_state.move_step + 1)
         st.rerun()
     if c3.button("Reset"):
-        st.session_state.move_step = 1
+        st.session_state.move_step = min_step
         st.rerun()
 
     # --- Mark Solved / Unsolved ---
@@ -233,14 +264,24 @@ with col1:
 
     st.markdown("---")
     # Use the session state variable as the value
-    show_solution = st.checkbox("Reveal SAN Solution", value=st.session_state.show_san)
+    reveal_label = "Reveal Refutation" if blunder_mode else "Reveal SAN Solution"
+    show_solution = st.checkbox(reveal_label, value=st.session_state.show_san)
 
     # Update state based on checkbox
     st.session_state.show_san = show_solution
 
     if st.session_state.show_san:
-        formatted_moves = [f"**{m}**" if i == st.session_state.move_step - 1 else m for i, m in enumerate(san_moves)]
-        st.markdown(f"**Moves:** {' '.join(formatted_moves)}")
+        if blunder_mode:
+            # Exclude the blunder move (index 0); show the refutation moves only
+            solution_moves = san_moves[1:]
+            formatted_moves = [
+                f"**{m}**" if i == st.session_state.move_step - 1 else m
+                for i, m in enumerate(solution_moves)
+            ]
+            st.markdown(f"**Refutation:** {' '.join(formatted_moves)}")
+        else:
+            formatted_moves = [f"**{m}**" if i == st.session_state.move_step - 1 else m for i, m in enumerate(san_moves)]
+            st.markdown(f"**Moves:** {' '.join(formatted_moves)}")
     else:
         st.info("Solution hidden. Use the checkbox to reveal moves.")
 
@@ -251,8 +292,19 @@ with col2:
     initial_board.push_uci(uci_moves[0])
     player_color = initial_board.turn
 
-    last_move = chess.Move.from_uci(uci_moves[st.session_state.move_step-1])
-    board_svg = chess.svg.board(board=board, orientation=player_color, lastmove=last_move, size=500)
+    if blunder_mode:
+        blunder_san = san_moves[0]
+        st.markdown(f"### ⚠️ Blunder to visualize: **{blunder_san}**")
+        orientation = not player_color  # flipped: perspective of the side playing the blunder
+        if st.session_state.move_step == 0:
+            board_svg = chess.svg.board(board=board, orientation=orientation, size=500)
+        else:
+            last_move = chess.Move.from_uci(uci_moves[st.session_state.move_step])
+            board_svg = chess.svg.board(board=board, orientation=orientation, lastmove=last_move, size=500)
+    else:
+        last_move = chess.Move.from_uci(uci_moves[st.session_state.move_step - 1])
+        board_svg = chess.svg.board(board=board, orientation=player_color, lastmove=last_move, size=500)
+
     st.image(board_svg)
 
 # --- Sidebar: Woodpecker Review Summary ---
